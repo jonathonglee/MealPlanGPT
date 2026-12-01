@@ -38,3 +38,6 @@ The first 15,000 CSV rows are a convenience subset, not a random sample. RecipeN
 - `tests/test_retrieval.py`: offline retrieval tests
 
 Dataset reference: Bień et al. (2020), RecipeNLG: A Cooking Recipes Dataset for Semi-Structured Text Generation, https://aclanthology.org/2020.inlg-1.4/ .
+
+## V3: Optional recipe photography
+Generate a meal, then click **Generate recipe image** in the Recipe Generator tab. The existing OpenAI key is used; optionally set `OPENAI_IMAGE_MODEL = "gpt-image-1"` in Streamlit secrets. Image generation requires model access and incurs a separate API charge. Images are illustrative, not evidence of recipe accuracy. Up to five images are retained in the current session; resetting the session clears them. Recipe titles, servings, times and ingredient availability are model-generated estimates and should be checked. No photo is generated automatically.

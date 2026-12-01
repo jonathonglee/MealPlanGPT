@@ -1,9 +1,10 @@
 import os
+import hashlib
 from datetime import date,timedelta
 import pandas as pd
 import streamlit as st
 from retrieval import load_recipes,rank,normalize
-from ai import scan,generate
+from ai import scan,generate,recipe_image
 from styles import apply_styles, recipe_heading
 
 st.set_page_config(page_title='MealPlanGPT',page_icon='🍲',layout='wide')
@@ -13,7 +14,8 @@ def setting(name,default=''):
     try: return st.secrets.get(name,os.getenv(name,default))
     except Exception: return os.getenv(name,default)
 key=setting('OPENAI_API_KEY'); model=setting('OPENAI_MODEL','gpt-4.1-mini')
-for name,value in {'inventory':[], 'messages':[], 'cooked':[], 'last_recipe':'', 'refs':[], 'editor_version':0,'detected':[], 'recipe_count':0}.items():
+image_model=setting('OPENAI_IMAGE_MODEL','gpt-image-1')
+for name,value in {'recipe_images':{}, 'inventory':[], 'messages':[], 'cooked':[], 'last_recipe':'', 'refs':[], 'editor_version':0,'detected':[], 'recipe_count':0}.items():
     if name not in st.session_state: st.session_state[name]=value
 @st.cache_resource(show_spinner=False)
 def corpus(): return load_recipes()
@@ -25,7 +27,7 @@ with st.sidebar:
     st.caption('Dates are planning signals, not proof of food safety. Check storage and condition independently.')
     if st.button('Reset session'):
         for n in ['inventory','messages','cooked','last_recipe','refs','detected']: st.session_state[n]=[] if n!='last_recipe' else ''
-        st.session_state.recipe_count=0; st.session_state.editor_version+=1; st.rerun()
+        st.session_state.recipe_images={}; st.session_state.recipe_count=0; st.session_state.editor_version+=1; st.rerun()
     st.caption('Photos and pantry/chat context are sent to the configured AI provider when you request analysis. Avoid personal information. History is session-only.')
 kitchen, recipes, assistant = st.tabs(['My Kitchen','Recipe Generator','AI Cooking Assistant'])
 with kitchen:
@@ -104,7 +106,27 @@ with recipe_slot:
     if st.session_state.last_recipe:
         with st.container(border=True):
             recipe_heading()
-            st.markdown(st.session_state.last_recipe)
+            recipe_text=st.session_state.last_recipe
+            image_id=hashlib.sha256((image_model+'\n'+recipe_text).encode()).hexdigest()
+            images=st.session_state.recipe_images
+            # Cooking advice is not necessarily a complete recipe.
+            is_full_recipe = ('ingredients' in recipe_text.lower() and any(
+                word in recipe_text.lower() for word in ('directions','instructions','steps','method')))
+            if is_full_recipe:
+                if image_id not in images:
+                    st.caption('Optional: visualize this meal. Generating an image makes a separate, billable AI request.')
+                    if st.button('Generate recipe image',key='generate_recipe_image',disabled=not key):
+                        try:
+                            with st.spinner('Creating your recipe photograph…'):
+                                raw=recipe_image(key,image_model,recipe_text)
+                            images[image_id]=raw
+                            # Bound memory use; retain the five most recent images.
+                            while len(images)>5: del images[next(iter(images))]
+                        except Exception as e:
+                            st.warning(f'Image generation failed ({type(e).__name__}). Your recipe is still available. Check image model access and API billing before retrying.')
+                if image_id in images:
+                    st.image(images[image_id],caption='AI-generated serving suggestion. Actual results may vary.',use_container_width=True)
+            st.markdown(recipe_text)
         if st.button('Mark latest recipe as cooked'):
             if st.session_state.last_recipe not in st.session_state.cooked: st.session_state.cooked.append(st.session_state.last_recipe)
             st.success('Saved to this session’s cooked history.')
