@@ -1,4 +1,4 @@
-# MealPlanGPT — Group 11 | MIS 556/456
+# MealPlanGPT - Group 11 | MIS 556
 An expiration-aware recipe planner with fridge photo recognition, RecipeNLG retrieval, LLM generation and conversational alternatives. No fine-tuning.
 
 ## Deploy to Streamlit Community Cloud
