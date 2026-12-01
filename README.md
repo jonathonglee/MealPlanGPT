@@ -1,6 +1,9 @@
 # MealPlanGPT - Group 11 | MIS 556
 An expiration-aware recipe planner with fridge photo recognition, RecipeNLG retrieval, LLM generation and conversational alternatives. No fine-tuning.
 
+**Live Application**
+https://mealplangpt.streamlit.app/
+
 ## Deploy to Streamlit Community Cloud
 1. Extract the ZIP. Create a GitHub repository and upload the **contents** of this folder (including `.streamlit/config.toml` and `.gitignore`, preferably via Git or VS Code). Do not upload a real secrets file.
 2. Open https://share.streamlit.io/ and create an app from your repository, branch `main`, entrypoint `app.py`.
