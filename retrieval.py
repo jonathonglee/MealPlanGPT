@@ -15,7 +15,7 @@ def parse_list(v):
         x=ast.literal_eval(str(v)); return [str(y) for y in x] if isinstance(x,list) else []
     except (ValueError,SyntaxError): return []
 
-def load_csv(path, limit=15000):
+def load_csv(path, limit=100000):
     import pandas as pd
     df=pd.read_csv(path,nrows=limit,low_memory=False).fillna('')
     df.columns=[str(c).strip().lower() for c in df.columns]

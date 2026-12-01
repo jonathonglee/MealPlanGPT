@@ -89,7 +89,7 @@ with recipes:
     if make: answer('Generate one practical meal using my current pantry and prioritize soon-to-expire ingredients.',True)
     if st.button('Suggest a different recipe',disabled=not key or not pantry):
         answer('Suggest a substantially different recipe using the current pantry; avoid previous and cooked recipes.',True)
-    st.caption('First retrieval may download the full Kaggle archive (~638 MB); only 15,000 rows are read.')
+    st.caption('First retrieval may download the full Kaggle archive (~638 MB); up to 100,000 rows are read.')
     recipe_slot=st.container()
 with assistant:
     st.subheader('4 · Ask your AI chef')

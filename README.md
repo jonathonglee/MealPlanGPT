@@ -12,7 +12,7 @@ https://mealplangpt.streamlit.app/
    OPENAI_API_KEY = "your-real-key"
    OPENAI_MODEL = "gpt-4.1-mini"
    ```
-4. Deploy. On first recipe request, KaggleHub downloads RecipeNLG (the midterm download was about 638 MB). The app caches the first 15,000 rows after filtering. Cloud storage, network and memory limits may prevent the download; test before presenting. No fake recipe fallback is included.
+4. Deploy. On first recipe request, KaggleHub downloads RecipeNLG (the midterm download was about 638 MB). The app caches the first 100,000 rows after filtering. Cloud storage, network and memory limits may prevent the download; test before presenting. No fake recipe fallback is included.
 5. If automatic loading fails, prepare a local index as below and arrange permitted hosting of that index or run locally. Do not redistribute RecipeNLG data without checking its terms. A public app using your API key can incur charges; restrict access or use a limited project budget and monitor usage.
 
 ## Local setup (Windows PowerShell)
@@ -31,7 +31,7 @@ Download the actual CSV from https://www.kaggle.com/datasets/luigimatteo/recipen
 Upload a fridge image, identify and confirm ingredients, manually enter dates (or leave unknown), generate a meal, expand RAG evidence, mark a recipe cooked, then request a different meal. The example pantry button is useful as a backup. Session history is not persistent across browser sessions; users can tell the chatbot what they cooked last week. No guarantee of unique recipes, complete ingredient use, or food safety. Image recognition can miss or misidentify foods; confirm everything. Dates are never inferred from photos. Past-date items are excluded from the pantry; verify generated output independently, especially allergies. Images and chat context are sent to OpenAI when requested.
 
 ## Method
-The first 15,000 CSV rows are a convenience subset, not a random sample. RecipeNLG NER ingredient strings are matched by normalized phrase overlap. Score = 4 × sum(1/(1+days)) for matched known dates + 2 × pantry coverage − 0.2 × missing ingredient count. Top five records are sent as context to an existing LLM. Unknown dates get no urgency bonus. This is lexical RAG, not vector search or fine-tuning. Generated recipes can be new adaptations. The evidence panel displays retrieval candidates, not proof that every generated claim is supported. Actual waste reduction has not been measured.
+The first 100,000 CSV rows are a convenience subset, not a random sample. RecipeNLG NER ingredient strings are matched by normalized phrase overlap. Score = 4 × sum(1/(1+days)) for matched known dates + 2 × pantry coverage − 0.2 × missing ingredient count. Top five records are sent as context to an existing LLM. Unknown dates get no urgency bonus. This is lexical RAG, not vector search or fine-tuning. Generated recipes can be new adaptations. The evidence panel displays retrieval candidates, not proof that every generated claim is supported. Actual waste reduction has not been measured.
 
 ## Files
 - `app.py`: Streamlit interface and session state
