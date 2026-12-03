@@ -41,3 +41,6 @@ The first 100,000 CSV rows are a convenience subset, not a random sample. Recipe
 - `tests/test_retrieval.py`: offline retrieval tests
 
 Dataset reference: Bień et al. (2020), RecipeNLG: A Cooking Recipes Dataset for Semi-Structured Text Generation, https://aclanthology.org/2020.inlg-1.4/ .
+
+## V4: Your Cookbook
+Save generated recipes or assistant responses, favorite them, rename them, add notes, search, and mark them cooked. Export JSON before leaving the session; import merges by recipe content without overwriting existing notes. A Markdown export is also available. Reset session preserves the cookbook, but closing the browser may lose it. The cookbook holds up to 200 entries. Optional AI cookbook context includes up to eight saved recipes (favorites first); it may increase token usage. No recipe image generation is included.

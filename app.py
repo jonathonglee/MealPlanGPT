@@ -5,6 +5,7 @@ import streamlit as st
 from retrieval import load_recipes,rank,normalize
 from ai import scan,generate
 from styles import apply_styles, recipe_heading
+from cookbook import entry, parse_book, export_book, context, MAX_RECIPES
 
 st.set_page_config(page_title='MealPlanGPT',page_icon='🍲',layout='wide')
 apply_styles()
@@ -13,7 +14,7 @@ def setting(name,default=''):
     try: return st.secrets.get(name,os.getenv(name,default))
     except Exception: return os.getenv(name,default)
 key=setting('OPENAI_API_KEY'); model=setting('OPENAI_MODEL','gpt-4.1-mini')
-for name,value in {'inventory':[], 'messages':[], 'cooked':[], 'last_recipe':'', 'refs':[], 'editor_version':0,'detected':[], 'recipe_count':0}.items():
+for name,value in {'inventory':[], 'messages':[], 'cooked':[], 'last_recipe':'', 'refs':[], 'editor_version':0,'detected':[], 'recipe_count':0,'cookbook':[], 'include_book':True}.items():
     if name not in st.session_state: st.session_state[name]=value
 @st.cache_resource(show_spinner=False)
 def corpus(): return load_recipes()
@@ -26,8 +27,8 @@ with st.sidebar:
     if st.button('Reset session'):
         for n in ['inventory','messages','cooked','last_recipe','refs','detected']: st.session_state[n]=[] if n!='last_recipe' else ''
         st.session_state.recipe_count=0; st.session_state.editor_version+=1; st.rerun()
-    st.caption('Photos and pantry/chat context are sent to the configured AI provider when you request analysis. Avoid personal information. History is session-only.')
-kitchen, recipes, assistant = st.tabs(['My Kitchen','Recipe Generator','AI Cooking Assistant'])
+    st.caption('Photos and pantry/chat context are sent to the configured AI provider when you request analysis. Avoid personal information. History and cookbook are session-only unless you export your cookbook. Saved recipes may be sent to the AI when cookbook context is enabled.')
+kitchen, recipes, assistant, book_tab = st.tabs(['My Kitchen','Recipe Generator','AI Cooking Assistant','Your Cookbook'])
 with kitchen:
     st.subheader('1 · Scan your fridge (optional)')
     photo=st.file_uploader('Upload a JPG, PNG or WEBP',type=['jpg','jpeg','png','webp'])
@@ -69,12 +70,24 @@ with kitchen:
             cols = st.columns([2,1]); cols[0].write(n); cols[1].markdown(f':{color}[{label}]')
     st.info('When your pantry is ready, open the Recipe Generator tab.')
 
+def save_controls(text, prefix):
+    item=entry(text)
+    book=st.session_state.cookbook
+    existing=next((r for r in book if r['id']==item['id']),None)
+    a,b=st.columns(2)
+    if a.button('Saved to cookbook' if existing else 'Save to Your Cookbook',key=prefix+'_save',disabled=existing is not None or len(book)>=MAX_RECIPES):
+        book.append(item); st.rerun()
+    if b.button('♥ Remove favorite' if existing and existing['favorite'] else '♡ Add to favorites',key=prefix+'_fav',disabled=existing is None and len(book)>=MAX_RECIPES):
+        if existing: existing['favorite']=not existing['favorite']
+        else: item['favorite']=True; book.append(item)
+        st.rerun()
+
 def answer(request, is_recipe=False):
     try:
         with st.spinner('Retrieving recipes and generating a response…'):
             rows=corpus(); refs=rank(rows,pantry,k=5)
             history=st.session_state.messages+ [{'role':'user','content':'Previously marked cooked: '+x} for x in st.session_state.cooked[-5:]]
-            result=generate(key,model,pantry,refs,history,request,allergies,use_all)
+            result=generate(key,model,pantry,refs,history,request,allergies,use_all,context(st.session_state.cookbook) if st.session_state.get("include_book",False) else [])
         st.session_state.refs=refs; st.session_state.messages.extend([{'role':'user','content':request},{'role':'assistant','content':result}])
         if is_recipe: 
             st.session_state.last_recipe=result
@@ -94,17 +107,19 @@ with recipes:
 with assistant:
     st.subheader('4 · Ask your AI chef')
     st.caption('Ask for alternatives, substitutions or cooking advice. Your current pantry and recent conversation are included.')
+    st.checkbox('Include saved cookbook recipes in AI context',key='include_book')
     chat_slot=st.container()
     with st.form('chat',clear_on_submit=True):
         prompt=st.text_input('Ask your cooking assistant',max_chars=1500)
         send=st.form_submit_button('Send',disabled=not key or not pantry)
     if send and prompt.strip():
-        if answer(prompt,True): st.rerun()
+        if answer(prompt,False): st.session_state.recipe_count+=1; st.rerun()
 with recipe_slot:
     if st.session_state.last_recipe:
         with st.container(border=True):
             recipe_heading()
             st.markdown(st.session_state.last_recipe)
+        save_controls(st.session_state.last_recipe,'latest')
         if st.button('Mark latest recipe as cooked'):
             if st.session_state.last_recipe not in st.session_state.cooked: st.session_state.cooked.append(st.session_state.last_recipe)
             st.success('Saved to this session’s cooked history.')
@@ -118,8 +133,55 @@ with recipe_slot:
     with st.expander(f'Cooked history ({len(st.session_state.cooked)})'):
         for r in st.session_state.cooked: st.markdown(r); st.divider()
 with chat_slot:
-    for msg in st.session_state.messages:
-        with st.chat_message(msg['role']): st.markdown(msg['content'])
+    for i,msg in enumerate(st.session_state.messages):
+        with st.chat_message(msg['role']):
+            st.markdown(msg['content'])
+            if msg['role']=='assistant': save_controls(msg['content'],f'chat_{i}')
+with book_tab:
+    with st.container(key='personal_cookbook',border=True):
+        st.markdown('<div class="cookbook-heading"><h1>Your Cookbook</h1><p>Good food. Great memories.</p></div>',unsafe_allow_html=True)
+        book=st.session_state.cookbook
+        a,b=st.columns(2)
+        a.metric('Saved recipes',len(book)); b.metric('Favorites',sum(r['favorite'] for r in book))
+        search=st.text_input('Search your cookbook',placeholder='Search by recipe name…')
+        favorites=st.radio('Show recipes',['All recipes','♥ Favorites'],horizontal=True)
+        visible=[r for r in book if search.casefold() in r['title'].casefold() and (favorites=='All recipes' or r['favorite'])]
+        if not visible: st.info('No matching recipes. Save a recipe from the generator or assistant to start your cookbook.')
+        for r in visible:
+            rid=r['id']
+            with st.container(border=True):
+                a,b=st.columns([5,1]); a.subheader(r['title'])
+                if b.button('♥' if r['favorite'] else '♡',key='heart_'+rid,help='Toggle favorite'):
+                    r['favorite']=not r['favorite']; st.rerun()
+                st.caption('Saved '+r['saved'])
+                with st.expander('View recipe and notes'):
+                    st.markdown(r['recipe'])
+                    with st.form('edit_'+rid):
+                        title=st.text_input('Recipe name',value=r['title'],max_chars=150)
+                        notes=st.text_area('Personal cooking notes',value=r['notes'],max_chars=4000)
+                        if st.form_submit_button('Save changes'):
+                            r['title']=title.strip() or r['title']; r['notes']=notes; st.rerun()
+                    if st.button('Mark as cooked',key='cooked_'+rid):
+                        if r['recipe'] not in st.session_state.cooked: st.session_state.cooked.append(r['recipe'])
+                        st.success('Added to cooked history.')
+                    confirm=st.checkbox('Confirm removal',key='confirm_'+rid)
+                    if st.button('Remove recipe',key='remove_'+rid,disabled=not confirm):
+                        book.remove(r); st.rerun()
+        st.divider()
+        st.subheader('Keep your cookbook')
+        st.caption('Export before closing the app. Import merges recipes without replacing existing entries. Reset session keeps your cookbook.')
+        st.download_button('Download cookbook (JSON)',export_book(book),'mealplangpt-cookbook.json','application/json')
+        readable='\n\n---\n\n'.join('# '+r['title']+'\n\n'+r['recipe']+'\n\nNotes: '+r['notes'] for r in book)
+        st.download_button('Download readable cookbook',readable,'mealplangpt-cookbook.md','text/markdown')
+        uploaded=st.file_uploader('Import a cookbook JSON file',type=['json'],key='book_import')
+        if st.button('Import cookbook',disabled=uploaded is None):
+            try:
+                incoming=parse_book(uploaded.getvalue()); known={r['id'] for r in book}
+                additions=[r for r in incoming if r['id'] not in known]
+                if len(book)+len(additions)>MAX_RECIPES: raise ValueError('Cookbook limit is 200 recipes.')
+                book.extend(additions); st.rerun()
+            except (ValueError,TypeError,UnicodeError) as e: st.error(str(e))
+        st.caption('Made with love, not waste.')
 with metrics:
     m1,m2,m3=st.columns(3)
     m1.metric('Available ingredients',len(pantry))

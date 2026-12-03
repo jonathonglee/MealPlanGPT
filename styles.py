@@ -24,6 +24,10 @@ def apply_styles():
     [data-testid="stChatMessage"] {background:#FFFCF7;border:1px solid #EBD8C7;border-radius:16px;}
     .recipe-heading {display:flex;align-items:center;gap:12px;}
     .recipe-heading img {width:54px;}
+    .st-key-personal_cookbook {position:relative;background:#FFFCF2;border:1px solid #D8B59A;border-radius:14px;padding:24px 24px 24px 54px;box-shadow:4px 5px 0 #D39B77;}
+    .st-key-personal_cookbook::before {content:"";position:absolute;left:0;top:20px;bottom:20px;width:35px;pointer-events:none;background:radial-gradient(ellipse at 70% 50%,transparent 38%,#55463C 42%,#55463C 54%,#B4A89C 58%,transparent 64%) 0 0/35px 34px repeat-y;}
+    .cookbook-heading {border-bottom:2px solid #D8B59A;margin-bottom:12px;}
+    .cookbook-heading p {color:#765448;font-style:italic;}
     .meal-footer {text-align:center;color:#765448;font-size:.9rem;margin-top:28px;}
     @media(max-width:600px){.meal-hero{padding:16px;gap:12px}.meal-hero .decor{display:none}.stTabs [data-baseweb="tab-list"]{gap:4px}}
     </style>""",unsafe_allow_html=True)
