@@ -1,10 +1,12 @@
 import os
+import hashlib
 from datetime import date,timedelta
 import pandas as pd
 import streamlit as st
 from retrieval import load_recipes,rank,normalize
 from ai import scan,generate
 from styles import apply_styles, recipe_heading
+from smart_kitchen import export_pantry, parse_pantry, shopping_items
 from cookbook import entry, parse_book, export_book, context, MAX_RECIPES
 
 st.set_page_config(page_title='MealPlanGPT',page_icon='🍲',layout='wide')
@@ -23,6 +25,13 @@ with st.sidebar:
     if not key: st.warning('Configure OPENAI_API_KEY in Streamlit secrets to enable AI features.')
     allergies=st.text_input('Allergies / dietary restrictions',max_chars=500)
     use_all=st.checkbox('Try to use every available ingredient')
+    with st.expander('Cooking preferences',expanded=False):
+        servings=st.selectbox('Servings',['No preference',1,2,3,4,5,6,8])
+        time_limit=st.selectbox('Maximum cooking time',['No preference','15 minutes','30 minutes','45 minutes','60 minutes','90 minutes'])
+        cuisine=st.selectbox('Preferred cuisine',['Any','American','Italian','Mexican','Chinese','Japanese','Indian','Mediterranean','Other'])
+        skill=st.selectbox('Cooking experience',['Any','Beginner','Intermediate','Advanced'])
+        equipment=st.multiselect('Available appliances (empty = unspecified)',['Stovetop','Oven','Air fryer','Slow cooker','Microwave','Pressure cooker','Grill'])
+    preferences={'servings':servings,'maximum_total_time':time_limit,'cuisine':cuisine,'skill':skill,'available_appliances':equipment}
     st.caption('Dates are planning signals, not proof of food safety. Check storage and condition independently.')
     if st.button('Reset session'):
         for n in ['inventory','messages','cooked','last_recipe','refs','detected']: st.session_state[n]=[] if n!='last_recipe' else ''
@@ -62,12 +71,26 @@ with kitchen:
     st.session_state.inventory=inventory
     if expired: st.warning('Past-date items excluded: '+', '.join(expired))
     if any(d is None for d in pantry.values()): st.info('Unknown dates are allowed but receive no expiration urgency bonus.')
-    if pantry:
-        st.subheader('Expiration overview')
-        for n,d in sorted(pantry.items(),key=lambda item: item[1] if item[1] is not None else float('inf')):
-            label = 'Unknown date' if d is None else ('Today' if d == 0 else f'{d} day(s) remaining')
-            color = 'gray' if d is None else ('red' if d <= 2 else ('orange' if d <= 7 else 'green'))
-            cols = st.columns([2,1]); cols[0].write(n); cols[1].markdown(f':{color}[{label}]')
+    st.subheader('Use It Before You Lose It')
+    st.caption('Planning dates only; not a food safety assessment.')
+    groups=[('Past date',[(n,-1) for n in expired],'red'),('Use soon (0–2 days)',[(n,d) for n,d in pantry.items() if d is not None and d<=2],'red'),('Coming up (3–7 days)',[(n,d) for n,d in pantry.items() if d is not None and 3<=d<=7],'orange'),('Later (8+ days)',[(n,d) for n,d in pantry.items() if d is not None and d>=8],'green'),('Unknown date',[(n,d) for n,d in pantry.items() if d is None],'gray')]
+    cols=st.columns(3)
+    cols[0].metric('Use soon',len(groups[1][1])); cols[1].metric('Past date',len(expired)); cols[2].metric('Unknown dates',len(groups[4][1]))
+    for title,items,color in groups:
+        if items:
+            with st.container(border=True):
+                st.markdown(f'**:{color}[{title}]**')
+                for n,d in sorted(items,key=lambda x:x[1] if x[1] is not None else 0):
+                    left,right=st.columns([3,2]); left.text(n); right.write('Past date' if d==-1 else 'Unknown' if d is None else 'Today' if d==0 else f'{d} days left')
+    with st.expander('Keep your pantry'):
+        st.caption('Export your inventory before leaving. Import replaces the current pantry only after confirmation.')
+        st.download_button('Download pantry (JSON)',export_pantry(inventory),'mealplangpt-pantry.json','application/json')
+        pantry_file=st.file_uploader('Import pantry JSON',type=['json'],key='pantry_import')
+        replace=st.checkbox('Replace my current pantry with imported items')
+        if st.button('Import pantry',disabled=pantry_file is None or not replace):
+            try:
+                st.session_state.inventory=parse_pantry(pantry_file.getvalue()); st.session_state.editor_version+=1; st.rerun()
+            except (ValueError,TypeError,UnicodeError) as e: st.error(str(e))
     st.info('When your pantry is ready, open the Recipe Generator tab.')
 
 def save_controls(text, prefix):
@@ -87,7 +110,7 @@ def answer(request, is_recipe=False):
         with st.spinner('Retrieving recipes and generating a response…'):
             rows=corpus(); refs=rank(rows,pantry,k=5)
             history=st.session_state.messages+ [{'role':'user','content':'Previously marked cooked: '+x} for x in st.session_state.cooked[-5:]]
-            result=generate(key,model,pantry,refs,history,request,allergies,use_all,context(st.session_state.cookbook) if st.session_state.get("include_book",False) else [])
+            result=generate(key,model,pantry,refs,history,request,allergies,use_all,context(st.session_state.cookbook) if st.session_state.get("include_book",False) else [],preferences=preferences)
         st.session_state.refs=refs; st.session_state.messages.extend([{'role':'user','content':request},{'role':'assistant','content':result}])
         if is_recipe: 
             st.session_state.last_recipe=result
@@ -120,6 +143,29 @@ with recipe_slot:
             recipe_heading()
             st.markdown(st.session_state.last_recipe)
         save_controls(st.session_state.last_recipe,'latest')
+        with st.container(border=True):
+            st.subheader('Your Shopping List')
+            st.caption('Buy only what you need. Review the AI-suggested items and assumed staples before shopping.')
+            rid=hashlib.sha256(st.session_state.last_recipe.encode()).hexdigest()[:20]
+            list_key='shopping_'+rid
+            if list_key not in st.session_state:
+                st.session_state[list_key]=shopping_items(st.session_state.last_recipe)
+            items=st.session_state[list_key]
+            with st.form('shopping_add_'+rid,clear_on_submit=True):
+                custom=st.text_input('Add an item',max_chars=250)
+                if st.form_submit_button('Add to list') and custom.strip() and custom.strip() not in items and len(items)<100:
+                    items.append(custom.strip()); st.rerun()
+            remaining=[]; completed=0
+            for i,item in enumerate(items):
+                a,b=st.columns([5,1]); token=hashlib.sha256(item.encode()).hexdigest()[:20]
+                if a.checkbox(item,key='shop_check_'+rid+token): completed+=1
+                else: remaining.append(item)
+                if b.button('Remove',key='shop_remove_'+rid+token): items.pop(i); st.rerun()
+            if items:
+                st.progress(completed/len(items),text=f'{completed} of {len(items)} items checked')
+            else: st.info('No items extracted. Review the recipe and add anything you need manually.')
+            st.download_button('Download remaining shopping list','\n'.join(remaining),'mealplangpt-shopping-list.txt','text/plain',key='shop_download_'+rid)
+
         if st.button('Mark latest recipe as cooked'):
             if st.session_state.last_recipe not in st.session_state.cooked: st.session_state.cooked.append(st.session_state.last_recipe)
             st.success('Saved to this session’s cooked history.')

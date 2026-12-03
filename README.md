@@ -44,3 +44,10 @@ Dataset reference: Bień et al. (2020), RecipeNLG: A Cooking Recipes Dataset for
 
 ## V4: Your Cookbook
 Save generated recipes or assistant responses, favorite them, rename them, add notes, search, and mark them cooked. Export JSON before leaving the session; import merges by recipe content without overwriting existing notes. A Markdown export is also available. Reset session preserves the cookbook, but closing the browser may lose it. The cookbook holds up to 200 entries. Optional AI cookbook context includes up to eight saved recipes (favorites first); it may increase token usage. No recipe image generation is included.
+
+## V5: Smart Kitchen
+- Cooking preferences in Settings apply to recipe and chat requests; AI compliance is not guaranteed.
+- Expiration tracker groups entered dates by urgency; past-date items remain excluded from generation.
+- Shopping list extracts the additional-ingredients section from the latest generated recipe. Review, add, remove, check off and download items; extraction is best effort and does not verify pantry quantities.
+- Pantry JSON export/import preserves entered dates and replaces inventory only with confirmation. Cookbook storage is unchanged. Shopping lists and preferences are session-only.
+- No additional API service or dependencies. Preferences are sent with generation requests.
