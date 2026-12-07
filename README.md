@@ -51,3 +51,29 @@ Save generated recipes or assistant responses, favorite them, rename them, add n
 - Shopping list extracts the additional-ingredients section from the latest generated recipe. Review, add, remove, check off and download items; extraction is best effort and does not verify pantry quantities.
 - Pantry JSON export/import preserves entered dates and replaces inventory only with confirmation. Cookbook storage is unchanged. Shopping lists and preferences are session-only.
 - No additional API service or dependencies. Preferences are sent with generation requests.
+
+## Quantity and Nutrition edition
+
+This edition retains the original four tabs. There is no multi-day meal planner or daily nutrition goal mode.
+
+- Optional quantity and mass unit (g, kg, oz, lb) for each pantry batch; unknown amounts are not guessed. Past-date and empty stock are excluded. Cooking confirmation in Recipe Generator deducts measured stock for the entire recipe. Pantry export supports the previous version.
+- The Recipe Generator uses structured AI outputs containing ingredient masses, servings and source IDs. Shopping lists account for measured ingredient shortages. The cooking assistant remains conversational; nutrition calculations are available for structured recipes and saved structured cookbook entries.
+- Optional per-serving targets in Settings: maximum calories, carbs, fat and sodium; minimum protein and fiber. For example, a maximum of 800 kcal and at least 30 g protein per serving. These are configurable meal preferences, not daily diet recommendations.
+- USDA FoodData Central SR Legacy April 2018 supplies ingredient-level nutrient data. Python calculates totals per serving. The model receives retrieved nutrient context and can revise once if goals are missed or unknown. Nutrient matching and weights are estimates; missing data stays unknown, and unmet goals are flagged.
+- RecipeNLG remains the original recipe retrieval source. Prepared local indexes are preferred. See [data setup](data/README.md). Only the original OpenAI API key is required. No USDA API key or additional dependencies.
+- Startup artwork and API key diagnostics are retained. Existing Streamlit secrets/configuration need no change. Session storage is not permanent; export pantry and cookbook to preserve them.
+
+### Setup and verification
+
+From the project directory, install requirements, configure your existing OpenAI key as before, and prepare the local data if desired:
+
+```bash
+python prepare_data.py full_dataset.csv --limit 20000
+python nutrition_catalog.py
+python -m unittest discover -s tests -v
+python -m streamlit run app.py
+```
+
+Or place the unextracted `FoodData_Central_sr_legacy_food_csv_2018-04.zip` in `data/`; the application will read it. The project ZIP does not include either actual dataset. Use Settings → RAG datasets and diagnostics to verify the catalog is loaded. Do not publicly redistribute RecipeNLG or upload API keys. Keep the USDA archive or generated JSON in the deployment repository (the JSON is not ignored by Git; the ZIP is ignored by default).
+
+Test with the example pantry, enable a per-serving calorie or protein goal, generate a recipe, inspect nutrient sources and the shopping list, then confirm cooking and check remaining stock. Live API calls and real dataset integration require deployment testing.
