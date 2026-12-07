@@ -26,18 +26,28 @@ def nutrient_values(food):
     return result
 
 def analyze(recipe, source_context=None, resolver=lookup):
-    totals={n:0. for n in NUTRIENTS}; incomplete=set(); sources=[]
+    totals={n:0. for n in NUTRIENTS}; counts={n:0 for n in NUTRIENTS}; sources=[]
+    missing={n:[] for n in NUTRIENTS}
     for i in recipe['ingredients']:
         try: food=resolver(source_context,i['food_query'])
-        except Exception: food=None 
+        except Exception: food=None
         if not food:
-            incomplete.update(NUTRIENTS); sources.append({'ingredient':i['name'],'query':i['food_query'],'grams':i['grams'],'status':'No reliable local nutrition match / dataset unavailable'}); continue
-        sources.append({'ingredient':i['name'],'query':i['food_query'],'grams':i['grams'],'status':'Estimated match','fdc_id':food['id'],'description':food['description'],'match_score':food['score'],'source':SOURCE})
+            for n in NUTRIENTS: missing[n].append(i['name'])
+            sources.append({'ingredient':i['name'],'query':i['food_query'],'grams':i['grams'],'status':'No reliable local nutrition match / dataset unavailable','missing_nutrients':list(NUTRIENTS)})
+            continue
+        src={'ingredient':i['name'],'query':i['food_query'],'grams':i['grams'],'status':'Estimated match','fdc_id':food['id'],'description':food['description'],'match_score':food['score'],'source':SOURCE,'missing_nutrients':[]}
+        if food.get('match_note'): src['match_note']=food['match_note']
         for n in NUTRIENTS:
             v=food['per100'].get(n)
-            if v is None: incomplete.add(n)
-            else: totals[n]+=v*i['grams']/100
-    return {'per_serving':{n:None if n in incomplete else v/recipe['servings'] for n,v in totals.items()},'sources':sources}
+            if type(v) not in (int,float) or not math.isfinite(v) or v<0:
+                missing[n].append(i['name']); src['missing_nutrients'].append(n)
+            else:
+                totals[n]+=v*i['grams']/100; counts[n]+=1
+        sources.append(src)
+    servings=recipe['servings']
+    return {'per_serving':{n:None if missing[n] else v/servings for n,v in totals.items()},
+            'known_subtotal':{n:v/servings if counts[n] else None for n,v in totals.items()},
+            'missing_by_nutrient':missing,'known_counts':counts,'ingredient_count':len(recipe['ingredients']), 'sources':sources}
 
 def check_targets(result, targets):
     values=result.get('per_serving',{}); checks=[]
