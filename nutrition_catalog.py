@@ -90,7 +90,7 @@ def catalog_status():
 
 # Conservative lexical retrieval with curated common-food aliases. Aliases select
 # records in the actual local USDA catalog; nutrient numbers are never hardcoded.
-ALIASES={'uncooked':'raw','dry':'raw','dried':'dried','carrots':'carrot','onions':'onion','eggs':'egg','tomatoes':'tomato','potatoes':'potato','beans':'bean','peppers':'pepper','apples':'apple','bananas':'banana','mushrooms':'mushroom','breasts':'breast','leaves':'leaf','cloves':'clove','broilers':'broiler','fryers':'fryer','tenders':'tender','tenderloins':'tenderloin','grounded':'ground'}
+ALIASES={'uncooked':'raw','dry':'raw','dried':'dried','carrots':'carrot','onions':'onion','eggs':'egg','tomatoes':'tomato','potatoes':'potato','beans':'bean','peppers':'pepper','apples':'apple','bananas':'banana','mushrooms':'mushroom','breasts':'breast','leaves':'leaf','cloves':'clove','broilers':'broiler','fryers':'fryer','tenders':'tender','tenderloins':'tenderloin','grounded':'ground','sugars':'sugar','oils':'oil'}
 STOP={'and','or','with','of','the','food','fresh','generic','plain','large','small','medium','chopped','sliced','minced','diced','whole','pieces'}
 COOKED={'cooked','boiled','roasted','fried','grilled','baked','steamed','broiled','braised','stewed','sauteed','poached','toasted'}
 PROCESSED={'breaded','breading','battered','batter','nugget','nuggets','patty','patties','deli','luncheon','smoked','rotisserie','seasoned','marinated','sauce','mix','restaurant','fast','babyfood','flavored','sweetened'}
@@ -103,10 +103,16 @@ def tokens(text):
 COMMON_RECORDS={171077:'Chicken, broiler or fryers, breast, skinless, boneless, meat only, raw',
                 171413:'Oil, olive, salad or cooking',
                 170931:'Spices, pepper, black',
-                173647:'Beverages, water, tap, drinking'}
+                173647:'Beverages, water, tap, drinking',
+                169655:'Sugars, granulated',
+                172336:'Oil, canola'}
 
 def common_record_id(query):
     q=tokens(query)
+    if 'sugar' in q and q<={'sugar','white','granulated','table','refined','regular'}:
+        return 169655
+    if 'oil' in q and q<={'oil','cooking','vegetable','neutral','canola','refined','regular'}:
+        return 172336
     if {'chicken','breast'}<=q and q<={'chicken','breast','raw','boneless','skinless','meat','only','broiler','fryer'}:
         return 171077
     if {'olive','oil'}<=q and q<={'olive','oil','extra','virgin','light','cooking','salad','raw','pure'}:
@@ -123,6 +129,10 @@ def score(query,description):
     if 'raw' in q and ('raw' not in d or d&COOKED): return 0.
     if q&COOKED and ('raw' in d or not d&COOKED): return 0.
     if q&COOKED and 'cooked' not in q and not (q&COOKED&d): return 0.
+    # Oils must not be replaced by spreads, dressings, or mixed dishes.
+    if 'oil' in q and not q&{'spread','margarine','dressing','mayonnaise'}:
+        if d&{'spread','margarine','dressing','mayonnaise','shortening','butter','spray'}: return 0.
+        if not re.match(r'^\s*oil\s*[, ]',description,re.I): return 0.
     # Never substitute breaded, seasoned, or other processed foods for plain food.
     if (d&PROCESSED)-q: return 0.
     if {'chicken','breast'}<=q and ((d&{'tender','tenderloin'})-q): return 0.
@@ -144,7 +154,10 @@ def candidates(query,limit=3):
         expected=tokens(COMMON_RECORDS[preferred])
         match=next((r for r in rows if r['id']==preferred and tokens(r['description'])==expected),None)
         if match is not None:
-            return [{**match,'score':1.0,'match_method':'generic ingredient alias'}][:limit]
+            proxy = preferred==172336 and 'canola' not in tokens(query)
+            return [{**match,'score':1.0,'match_method':'generic ingredient proxy' if proxy else 'generic ingredient alias',
+                     'match_note':'Unspecified cooking oil estimated using canola oil; actual oil may differ.' if proxy else ''}][:limit]
+        if preferred in (169655,172336): return []
     scored=[]
     for row in rows:
         s=score(query,row['description'])
@@ -157,7 +170,7 @@ def lookup(_unused,query):
     rows=candidates(query,5)
     if not rows: return None
     first=rows[0]
-    if first.get('match_method')=='generic ingredient alias': return first
+    if first.get('match_method') in ('generic ingredient alias','generic ingredient proxy'): return first
     # Reject ambiguous matches when the query omits preparation state and the top candidates disagree materially.
     q=tokens(query)
     if not (q&COOKED or 'raw' in q):
