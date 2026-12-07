@@ -3,7 +3,28 @@ from pathlib import Path
 import streamlit as st
 
 def asset(name):
-    return "data:image/png;base64," + base64.b64encode((Path(__file__).parent / "assets" / name).read_bytes()).decode()
+    """Load optional artwork; missing or unreadable artwork must not stop the app."""
+    root = Path(__file__).resolve().parent
+    stem = Path(name).stem
+    for folder in (root / "assets", root):
+        for filename in dict.fromkeys((name, stem + ".webp", stem + ".png")):
+            path = folder / filename
+            try:
+                data = path.read_bytes()
+            except OSError:
+                continue
+            if not data:
+                continue
+            mime = "image/png" if path.suffix.lower() == ".png" else "image/webp"
+            return f"data:{mime};base64," + base64.b64encode(data).decode("ascii")
+    return ""
+
+
+def artwork(name, alt="", css_class="", fallback=""):
+    uri = asset(name)
+    if uri:
+        return f'<img class="{css_class}" src="{uri}" alt="{alt}">'
+    return f'<span class="{css_class}" aria-hidden="true" style="font-size:2.5rem">{fallback}</span>' if fallback else ""
 
 def apply_styles():
     st.markdown("""<style>
@@ -31,7 +52,7 @@ def apply_styles():
     .meal-footer {text-align:center;color:#765448;font-size:.9rem;margin-top:28px;}
     @media(max-width:600px){.meal-hero{padding:16px;gap:12px}.meal-hero .decor{display:none}.stTabs [data-baseweb="tab-list"]{gap:4px}}
     </style>""",unsafe_allow_html=True)
-    st.markdown(f'<div class="meal-hero"><img src="{asset("cooking_pot.png")}" alt="Illustrated cooking pot"><div><h1>MealPlanGPT</h1><p>Cook smarter. Waste less.</p><small>Your AI-powered kitchen companion · Group 11</small></div><img class="decor" src="{asset("food_illustrations.png")}" alt=""></div>',unsafe_allow_html=True)
+    st.markdown(f'<div class="meal-hero">{artwork("cooking_pot.webp", "Illustrated cooking pot", fallback="🍲")}<div><h1>MealPlanGPT</h1><p>Cook smarter. Waste less.</p><small>Your AI-powered kitchen companion · Group 11</small></div>{artwork("food_illustrations.webp", css_class="decor")}</div>',unsafe_allow_html=True)
 
 def recipe_heading():
-    st.markdown(f'<div class="recipe-heading"><img src="{asset("chef_hat.png")}" alt=""><h2>Your recipe</h2></div>',unsafe_allow_html=True)
+    st.markdown(f'<div class="recipe-heading">{artwork("chef_hat.webp", fallback="👨‍🍳")}<h2>Your recipe</h2></div>',unsafe_allow_html=True)
