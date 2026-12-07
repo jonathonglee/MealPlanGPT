@@ -205,11 +205,23 @@ def nutrition_panel(result, rules, prefix):
         if rules: st.warning('Selected nutrition targets are unverified.')
         return
     values=result['per_serving']
+    partial=result.get('known_subtotal',{})
+    missing=result.get('missing_by_nutrient',{})
+    def shown(n):
+        v=values.get(n)
+        fmt='.0f' if n=='calories' else '.1f'
+        if v is not None: return format(v,fmt)
+        v=partial.get(n)
+        return '—' if v is None else format(v,fmt)+' (partial)'
     st.markdown('**Estimated nutrition · per serving**')
     cols=st.columns(4)
     for c,n in zip(cols,['calories','protein','carbs','fat']):
-        v=values.get(n); c.metric(LABELS[n], '—' if v is None else f'{v:.0f}' if n=='calories' else f'{v:.1f}')
-    st.caption(' · '.join(f"{LABELS[n]}: {'unknown' if values.get(n) is None else format(values[n],'.1f')}" for n in ['fiber','sugar','sodium']))
+        c.metric(LABELS[n],shown(n))
+    st.caption(' · '.join(f"{LABELS[n]}: {shown(n)}" for n in ['fiber','sugar','sodium']))
+    if any(values.get(n) is None for n in LABELS):
+        st.warning('Incomplete nutrition data. Partial values are subtotals from available records, not full recipe totals. Missing values are not counted as zero. Affected goals cannot be verified.')
+        for n,names in missing.items():
+            if names: st.caption(f"{LABELS[n]} missing: {', '.join(dict.fromkeys(names))}")
     checks=check_targets(result,rules)
     if checks:
         statuses={c['Status'] for c in checks}
@@ -221,6 +233,8 @@ def nutrition_panel(result, rules, prefix):
         for a in result['sources']:
             st.write(f"{a['ingredient']} ({a['grams']:g} g) — {a.get('description',a['status'])}")
             if 'fdc_id' in a: st.markdown(f"[USDA record {a['fdc_id']}](https://fdc.nal.usda.gov/food-details/{a['fdc_id']}/nutrients) · text-match score {a['match_score']:.2f}")
+            if a.get('match_note'): st.caption(a['match_note'])
+            if a.get('missing_nutrients'): st.caption('Missing: '+', '.join(LABELS[n] for n in a['missing_nutrients']))
 
 def make_recipe(ledger, when, meal_type, request, avoid=()):
     local_pantry=pantry_days(ledger,when)
