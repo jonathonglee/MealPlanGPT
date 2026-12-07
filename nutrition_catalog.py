@@ -88,13 +88,34 @@ def catalog_status():
     except Exception as e:
         return [],type(e).__name__
 
-# Lexical matching favors complete query overlap and penalizes irrelevant qualifiers.
-ALIASES={'uncooked':'raw','dry':'raw','dried':'dried','boneless':'boneless','skinless':'skinless','carrots':'carrot','onions':'onion','eggs':'egg','tomatoes':'tomato','potatoes':'potato','beans':'bean','peppers':'pepper','apples':'apple','bananas':'banana','mushrooms':'mushroom','breasts':'breast','leaves':'leaf','cloves':'clove','oil':'oil'}
+# Conservative lexical retrieval with curated common-food aliases. Aliases select
+# records in the actual local USDA catalog; nutrient numbers are never hardcoded.
+ALIASES={'uncooked':'raw','dry':'raw','dried':'dried','carrots':'carrot','onions':'onion','eggs':'egg','tomatoes':'tomato','potatoes':'potato','beans':'bean','peppers':'pepper','apples':'apple','bananas':'banana','mushrooms':'mushroom','breasts':'breast','leaves':'leaf','cloves':'clove','broilers':'broiler','fryers':'fryer','tenders':'tender','tenderloins':'tenderloin','grounded':'ground'}
 STOP={'and','or','with','of','the','food','fresh','generic','plain','large','small','medium','chopped','sliced','minced','diced','whole','pieces'}
 COOKED={'cooked','boiled','roasted','fried','grilled','baked','steamed','broiled','braised','stewed','sauteed','poached','toasted'}
+PROCESSED={'breaded','breading','battered','batter','nugget','nuggets','patty','patties','deli','luncheon','smoked','rotisserie','seasoned','marinated','sauce','mix','restaurant','fast','babyfood','flavored','sweetened'}
 
 def tokens(text):
     return {ALIASES.get(w,w) for w in re.findall(r'[a-z0-9]+',text.lower()) if w not in STOP}
+
+# Verified SR Legacy identifiers, used only for compatible generic queries.
+# Raw, boneless skinless chicken is the explicit default for unspecified breast.
+COMMON_RECORDS={171077:'Chicken, broiler or fryers, breast, skinless, boneless, meat only, raw',
+                171413:'Oil, olive, salad or cooking',
+                170931:'Spices, pepper, black',
+                173647:'Beverages, water, tap, drinking'}
+
+def common_record_id(query):
+    q=tokens(query)
+    if {'chicken','breast'}<=q and q<={'chicken','breast','raw','boneless','skinless','meat','only','broiler','fryer'}:
+        return 171077
+    if {'olive','oil'}<=q and q<={'olive','oil','extra','virgin','light','cooking','salad','raw','pure'}:
+        return 171413
+    if {'black','pepper'}<=q and q<={'black','pepper','ground','cracked','spice','spices','raw','dried','powder'}:
+        return 170931
+    if 'water' in q and q<={'water','tap','drinking','cold','warm','hot','raw','boiling','boiled','beverages','for','cooking'}:
+        return 173647
+    return None
 
 def score(query,description):
     q,d=tokens(query),tokens(description)
@@ -102,29 +123,42 @@ def score(query,description):
     if 'raw' in q and ('raw' not in d or d&COOKED): return 0.
     if q&COOKED and ('raw' in d or not d&COOKED): return 0.
     if q&COOKED and 'cooked' not in q and not (q&COOKED&d): return 0.
+    # Never substitute breaded, seasoned, or other processed foods for plain food.
+    if (d&PROCESSED)-q: return 0.
+    if {'chicken','breast'}<=q and ((d&{'tender','tenderloin'})-q): return 0.
     for qualifier in ('salted','unsalted','canned','frozen','dried','sweetened','unsweetened','skinless','boneless'):
         if qualifier in q and qualifier not in d: return 0.
     if ('unsalted' in d and 'salted' in q) or ('salted' in d and 'unsalted' in q): return 0.
+    if 'skinless' in q and 'skin' in d: return 0.
     if not q<=d: return 0.
     extras=d-q
-    return .85+.15*len(q)/len(d) - .025*len(extras&{'breaded','fried','sweetened','sauce','mix','babyfood','restaurant','fast','canned','frozen','dried','salted','skin'})
+    return .85+.15*len(q)/len(d) - .035*len(extras&{'fried','canned','frozen','dried','salted','skin','added','solution'})
 
 @lru_cache(maxsize=4096)
 def candidates(query,limit=3):
     rows,_=catalog_status()
+    preferred=common_record_id(query)
+    if preferred is not None:
+        # Require the record to actually exist and agree with its known description.
+        # If missing, continue ordinary retrieval, without inventing values.
+        expected=tokens(COMMON_RECORDS[preferred])
+        match=next((r for r in rows if r['id']==preferred and tokens(r['description'])==expected),None)
+        if match is not None:
+            return [{**match,'score':1.0,'match_method':'generic ingredient alias'}][:limit]
     scored=[]
     for row in rows:
         s=score(query,row['description'])
         if s>=.72:
             scored.append((s, sum(v is not None for v in row['per100'].values()),row))
     scored.sort(key=lambda item:(item[0],item[1]),reverse=True)
-    return [{**r,'score':round(s,3)} for s,_,r in scored[:limit]]
+    return [{**r,'score':round(s,3),'match_method':'lexical'} for s,_,r in scored[:limit]]
 
 def lookup(_unused,query):
     rows=candidates(query,5)
     if not rows: return None
-    # Reject ambiguous matches when the query omits preparation state and the top candidates disagree materially.
     first=rows[0]
+    if first.get('match_method')=='generic ingredient alias': return first
+    # Reject ambiguous matches when the query omits preparation state and the top candidates disagree materially.
     q=tokens(query)
     if not (q&COOKED or 'raw' in q):
         top=[r for r in rows if first['score']-r['score']<=.03]
