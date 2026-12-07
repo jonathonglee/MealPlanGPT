@@ -1,5 +1,5 @@
 """RecipeNLG loading and expiration-aware lexical retrieval."""
-import ast, json, re
+import ast, json, re, os, tempfile
 from pathlib import Path
 
 def normalize(s):
@@ -27,17 +27,52 @@ def load_csv(path, limit=100000):
     if not rows: raise ValueError('No usable recipes.')
     return rows
 
-def load_recipes():
-    path=Path(__file__).parent/'data'/'recipes.json'
-    if path.exists():
-        rows=json.loads(path.read_text(encoding='utf-8'))
-        if not rows: raise ValueError('Empty recipe index.')
-        return rows
+RECIPE_INDEX = Path(__file__).resolve().parent / 'data' / 'recipes.json'
+
+def local_only():
+    return os.getenv('MEALPLAN_LOCAL_ONLY', '').strip().lower() in ('1', 'true', 'yes')
+
+def recipe_index_path():
+    # A trusted deployment may mount an authorized private index outside the repo.
+    return Path(os.environ['RECIPE_INDEX_PATH']).expanduser() if os.getenv('RECIPE_INDEX_PATH') else RECIPE_INDEX
+
+def read_recipe_index(path):
+    rows = json.loads(path.read_text(encoding='utf-8'))
+    if not isinstance(rows, list) or not rows or any(
+        not isinstance(r, dict) or not {'id','title','ingredients','directions','ner'} <= r.keys()
+        or not isinstance(r['title'], str) or not all(isinstance(r[k], list) and all(isinstance(v,str) for v in r[k]) for k in ('ingredients','directions','ner'))
+        or not r['ner'] or not r['directions'] for r in rows):
+        raise ValueError('Invalid recipe index; regenerate using prepare_data.py.')
+    return rows
+
+def write_recipe_index(rows, path):
+    path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as f:
+            temp = Path(f.name)
+            json.dump(rows, f, ensure_ascii=False, separators=(',', ':'))
+        os.replace(temp, path)
+    finally:
+        if temp is not None and temp.exists(): temp.unlink()
+
+def kaggle_csv():
     import kagglehub
-    folder=Path(kagglehub.dataset_download('luigimatteo/recipenlg'))
-    files=list(folder.rglob('*.csv'))
-    if not files: raise FileNotFoundError('RecipeNLG CSV not found; see README for manual preparation.')
-    return load_csv(next((p for p in files if 'full_dataset' in p.name.lower()),files[0]))
+    folder = Path(kagglehub.dataset_download('luigimatteo/recipenlg'))
+    files = sorted(folder.rglob('*.csv'))
+    if not files: raise FileNotFoundError('RecipeNLG CSV not found; see README.')
+    return next((p for p in files if 'full_dataset' in p.name.lower()), files[0])
+
+def load_recipes():
+    path = recipe_index_path()
+    if path.exists(): return read_recipe_index(path)
+    if local_only() or os.getenv('RECIPE_INDEX_PATH'):
+        raise FileNotFoundError('Prepared RecipeNLG index missing; see data/README.md.')
+    rows = load_csv(kaggle_csv())
+    # Persist the processed index on this server; never require write access to generate.
+    try: write_recipe_index(rows, path)
+    except OSError: print('RecipeNLG index could not be saved; using in-memory rows.', flush=True)
+    return rows
 
 def rank(recipes, pantry, excluded=(), k=5):
     # pantry maps ingredient to days remaining, or None for unknown.
