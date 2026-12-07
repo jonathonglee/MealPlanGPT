@@ -3,26 +3,88 @@ import hashlib
 from datetime import date,timedelta
 import pandas as pd
 import streamlit as st
-from retrieval import load_recipes,rank,normalize
-from ai import scan,generate
+from retrieval import load_recipes,rank,normalize,recipe_index_path,local_only
+from ai import scan,generate,generate_recipe
 from styles import apply_styles, recipe_heading
 from smart_kitchen import export_pantry, parse_pantry, shopping_items
 from cookbook import entry, parse_book, export_book, context, MAX_RECIPES
+from inventory import FACTORS, grams, pantry_days, allocate
+from structured import render_recipe
+from nutrition import analyze, check_targets, LABELS, goal_penalty
+from nutrition_catalog import catalog_status, nutrition_context, retry_catalog, INDEX, ARCHIVE
 
 st.set_page_config(page_title='MealPlanGPT',page_icon='🍲',layout='wide')
 apply_styles()
 metrics = st.container()
-def setting(name,default=''):
-    try: return st.secrets.get(name,os.getenv(name,default))
-    except Exception: return os.getenv(name,default)
-key=setting('OPENAI_API_KEY'); model=setting('OPENAI_MODEL','gpt-4.1-mini')
-for name,value in {'inventory':[], 'messages':[], 'cooked':[], 'last_recipe':'', 'refs':[], 'editor_version':0,'detected':[], 'recipe_count':0,'cookbook':[], 'include_book':True}.items():
+def read_setting(name, default=''):
+    # Never print secret values or raw exceptions, which may contain secrets.
+    def inspect(value):
+        if value is None:
+            return '', 'not found'
+        if not isinstance(value, str):
+            return '', 'not a text value'
+        value = value.strip()
+        if not value:
+            return '', 'empty'
+        if name == 'OPENAI_API_KEY' and (
+            value.lower().startswith(('your-', 'your_', 'sk-proj-your', 'replace'))
+            or value.upper() == 'YOUR_ACTUAL_API_KEY'
+            or value.lower() in ('placeholder', 'your actual api key')
+        ):
+            return '', 'example placeholder, not a real key'
+        return value, 'loaded'
+
+    try:
+        value, secret_status = inspect(st.secrets.get(name))
+        if value:
+            return value, 'Streamlit secrets: loaded'
+    except Exception as exc:
+        secret_status = 'unavailable (' + type(exc).__name__ + ')'
+
+    value, env_status = inspect(os.getenv(name))
+    if value:
+        return value, 'Environment variable: loaded'
+    return default, ('Streamlit secrets: ' + secret_status
+                     + '; environment variable: ' + env_status)
+
+key, key_status = read_setting('OPENAI_API_KEY')
+model, _ = read_setting('OPENAI_MODEL', 'gpt-4.1-mini')
+print('MealPlanGPT startup diagnostic: OpenAI API key detected:', bool(key),
+      '|', key_status, flush=True)
+for name,value in {'inventory':[], 'messages':[], 'cooked':[], 'last_recipe':'', 'refs':[], 'editor_version':0,'detected':[], 'recipe_count':0,'cookbook':[], 'include_book':True,'last_structured':None,'last_nutrition':None,'last_cooked':False,'used_titles':[],'last_report':[]}.items():
     if name not in st.session_state: st.session_state[name]=value
 @st.cache_resource(show_spinner=False)
 def corpus(): return load_recipes()
 with st.sidebar:
     st.header('Settings')
-    if not key: st.warning('Configure OPENAI_API_KEY in Streamlit secrets to enable AI features.')
+    if not key:
+        st.warning('Configure OPENAI_API_KEY in Streamlit secrets to enable AI features.')
+        st.caption('API configuration status: ' + key_status)
+    else:
+        st.caption('OpenAI API key detected. API access is checked when you request an AI feature.')
+    with st.expander('RAG datasets and diagnostics', expanded=False):
+        st.caption('Local indexes are preferred. OpenAI still needs an internet connection.')
+        st.write('RecipeNLG index: ' + ('Present on disk' if recipe_index_path().is_file() else 'Not prepared'))
+        st.write('USDA nutrition: ' + ('Index present on disk' if INDEX.is_file() else 'Local archive present' if ARCHIVE.is_file() else 'Not prepared'))
+        st.caption('Dataset downloads: ' + ('Disabled (local-only mode)' if local_only() else 'Allowed when local indexes are missing'))
+        if st.button('Load / check recipe dataset'):
+            try:
+                with st.spinner('Loading RecipeNLG…'):
+                    rows=corpus()
+                st.session_state['recipe_data_status']=f'{len(rows):,} RecipeNLG records ready.'
+                st.session_state['recipe_data_ok']=True
+            except Exception as exc:
+                st.session_state['recipe_data_status']=f'RecipeNLG unavailable ({type(exc).__name__}). See data/README.md.'
+                st.session_state['recipe_data_ok']=False
+        if 'recipe_data_status' in st.session_state:
+            (st.success if st.session_state['recipe_data_ok'] else st.error)(st.session_state['recipe_data_status'])
+        if st.button('Load / retry nutrition dataset'):
+            with st.spinner('Preparing local nutrition records…'):
+                rows,error=retry_catalog()
+            st.session_state['nutrition_data_status']=f'Nutrition unavailable ({error}). See data/README.md.' if error else f'{len(rows):,} USDA nutrition records ready.'
+            st.session_state['nutrition_data_ok']=not bool(error)
+        if 'nutrition_data_status' in st.session_state:
+            (st.success if st.session_state['nutrition_data_ok'] else st.error)(st.session_state['nutrition_data_status'])
     allergies=st.text_input('Allergies / dietary restrictions',max_chars=500)
     use_all=st.checkbox('Try to use every available ingredient')
     with st.expander('Cooking preferences',expanded=False):
@@ -32,10 +94,25 @@ with st.sidebar:
         skill=st.selectbox('Cooking experience',['Any','Beginner','Intermediate','Advanced'])
         equipment=st.multiselect('Available appliances (empty = unspecified)',['Stovetop','Oven','Air fryer','Slow cooker','Microwave','Pressure cooker','Grill'])
     preferences={'servings':servings,'maximum_total_time':time_limit,'cuisine':cuisine,'skill':skill,'available_appliances':equipment}
+    with st.expander('Single-meal nutrition goals (per serving)',expanded=False):
+        st.caption('Optional meal-level targets, not daily intake prescriptions. Set only the rules you want.')
+        st.caption('Nutrition uses local USDA data, no separate key. Check or retry in RAG datasets and diagnostics.')
+        targets={}
+        for field,label,default,step,maximum in [
+            ('calories_max','Maximum calories (kcal)',800,25,5000),
+            ('protein_min','Minimum protein (g)',30,5,300),
+            ('carbs_max','Maximum carbohydrates (g)',60,5,500),
+            ('fat_max','Maximum fat (g)',35,5,300),
+            ('fiber_min','Minimum fiber (g)',5,1,100),
+            ('sodium_max','Maximum sodium (mg)',800,50,10000)]:
+            if st.checkbox(label,key='enable_'+field):
+                targets[field]=st.number_input(label+' target',min_value=1,max_value=maximum,value=default,step=step,key='value_'+field)
+        st.caption('Targets apply to one serving of the generated recipe. Estimates depend on ingredient weights and USDA matches. If a rule cannot be verified it will be flagged, not counted as met.')
     st.caption('Dates are planning signals, not proof of food safety. Check storage and condition independently.')
     if st.button('Reset session'):
         for n in ['inventory','messages','cooked','last_recipe','refs','detected']: st.session_state[n]=[] if n!='last_recipe' else ''
-        st.session_state.recipe_count=0; st.session_state.editor_version+=1; st.rerun()
+        st.session_state.recipe_count=0; st.session_state.last_structured=None; st.session_state.last_nutrition=None; st.session_state.last_cooked=False; st.session_state.used_titles=[]; st.session_state.last_report=[]; st.session_state.editor_version+=1; st.rerun()
+    st.caption('Nutrition goals are included in AI generation requests. Nutrition retrieval is local; only selected nutrient records and recipe context are sent to OpenAI.')
     st.caption('Photos and pantry/chat context are sent to the configured AI provider when you request analysis. Avoid personal information. History and cookbook are session-only unless you export your cookbook. Saved recipes may be sent to the AI when cookbook context is enabled.')
 kitchen, recipes, assistant, book_tab = st.tabs(['My Kitchen','Recipe Generator','AI Cooking Assistant','Your Cookbook'])
 with kitchen:
@@ -52,22 +129,34 @@ with kitchen:
         selected=st.multiselect('Detected ingredients',st.session_state.detected,default=st.session_state.detected)
         if st.button('Add confirmed ingredients'):
             existing={normalize(r['Ingredient']) for r in st.session_state.inventory}
-            st.session_state.inventory += [{'Ingredient':x,'Expiration':None} for x in selected if normalize(x) not in existing]
+            st.session_state.inventory += [{'Ingredient':x,'Expiration':None,'Quantity':None,'Unit':'g'} for x in selected if normalize(x) not in existing]
             st.session_state.detected=[]; st.session_state.editor_version+=1; st.rerun()
     st.subheader('2 · Confirm your pantry')
     if st.button('Load example pantry'):
-        st.session_state.inventory=[{'Ingredient':n,'Expiration':date.today()+timedelta(days=d)} for n,d in [('chicken',1),('spinach',2),('rice',180),('onion',8),('cheddar cheese',10)]]
+        st.session_state.inventory=[{'Ingredient':n,'Expiration':date.today()+timedelta(days=d),'Quantity':q,'Unit':'g'} for n,d,q in [('chicken breast',1,900),('spinach',2,300),('rice',180,1000),('onion',8,350),('cheddar cheese',10,250)]]
         st.session_state.editor_version+=1; st.rerun()
-    df=pd.DataFrame(st.session_state.inventory,columns=['Ingredient','Expiration'])
-    df['Expiration']=pd.to_datetime(df['Expiration']).dt.date
-    edited=st.data_editor(df,num_rows='dynamic',hide_index=True,key=f'pantry_{st.session_state.editor_version}',column_config={'Ingredient':st.column_config.TextColumn(required=True),'Expiration':st.column_config.DateColumn('Expiration date',format='YYYY-MM-DD')},use_container_width=True)
-    pantry={}; expired=[]; inventory=[]
+    st.caption('Enter optional weights in grams, kg, oz or lb. Use separate rows for batches with different dates. Blank quantities remain unverified.')
+    editor_id=f'pantry_{st.session_state.editor_version}'
+    base_key='pantry_base_'+editor_id
+    if base_key not in st.session_state:
+        for old_key in list(st.session_state.keys()):
+            if old_key.startswith('pantry_base_') and old_key!=base_key: del st.session_state[old_key]
+        # Freeze the base for this widget so row-edit diffs are not applied twice.
+        frame=pd.DataFrame(st.session_state.inventory,columns=['Ingredient','Expiration','Quantity','Unit'])
+        frame['Expiration']=pd.to_datetime(frame['Expiration']).dt.date
+        frame['Quantity']=pd.to_numeric(frame['Quantity'],errors='coerce').astype(float)
+        frame['Unit']=frame['Unit'].fillna('g')
+        st.session_state[base_key]=frame
+    edited=st.data_editor(st.session_state[base_key],num_rows='dynamic',hide_index=True,key=editor_id,column_config={'Ingredient':st.column_config.TextColumn(required=True),'Expiration':st.column_config.DateColumn('Expiration date',format='YYYY-MM-DD'),'Quantity':st.column_config.NumberColumn('Quantity',min_value=0.0,format='%.2f'),'Unit':st.column_config.SelectboxColumn('Unit',options=list(FACTORS),default='g')},use_container_width=True)
+    inventory=[]
     for _,r in edited.iterrows():
         if pd.isna(r['Ingredient']) or not str(r['Ingredient']).strip(): continue
-        n=str(r['Ingredient']).strip(); d=None if pd.isna(r['Expiration']) else pd.Timestamp(r['Expiration']).date(); inventory.append({'Ingredient':n,'Expiration':d})
-        days=None if d is None else (d-date.today()).days
-        if days is not None and days<0: expired.append(n)
-        else: pantry[n]=days
+        n=str(r['Ingredient']).strip(); d=None if pd.isna(r['Expiration']) else pd.Timestamp(r['Expiration']).date()
+        q=None if pd.isna(r['Quantity']) else float(r['Quantity']); u='g' if pd.isna(r['Unit']) else r['Unit']
+        try: grams(q,u)
+        except ValueError as e: st.warning(str(e)); q=None; u='g'
+        inventory.append({'Ingredient':n,'Expiration':d,'Quantity':q,'Unit':u})
+    pantry=pantry_days(inventory,date.today()); expired=list(dict.fromkeys(r['Ingredient'] for r in inventory if r['Expiration'] is not None and r['Expiration']<date.today()))
     st.session_state.inventory=inventory
     if expired: st.warning('Past-date items excluded: '+', '.join(expired))
     if any(d is None for d in pantry.values()): st.info('Unknown dates are allowed but receive no expiration urgency bonus.')
@@ -93,10 +182,12 @@ with kitchen:
             except (ValueError,TypeError,UnicodeError) as e: st.error(str(e))
     st.info('When your pantry is ready, open the Recipe Generator tab.')
 
-def save_controls(text, prefix):
-    item=entry(text)
+def save_controls(text, prefix, structured_recipe=None):
+    item=entry(text,structured_recipe)
     book=st.session_state.cookbook
     existing=next((r for r in book if r['id']==item['id']),None)
+    if existing and structured_recipe is not None and not existing.get('structured'):
+        existing['structured']=item['structured']
     a,b=st.columns(2)
     if a.button('Saved to cookbook' if existing else 'Save to Your Cookbook',key=prefix+'_save',disabled=existing is not None or len(book)>=MAX_RECIPES):
         book.append(item); st.rerun()
@@ -105,36 +196,93 @@ def save_controls(text, prefix):
         else: item['favorite']=True; book.append(item)
         st.rerun()
 
+def saved_context():
+    return context(st.session_state.cookbook) if st.session_state.get('include_book',False) else []
+
+def nutrition_panel(result, rules, prefix):
+    if result is None:
+        st.info('Nutrition not calculated. Use Calculate nutrition to retrieve local food records.')
+        if rules: st.warning('Selected nutrition targets are unverified.')
+        return
+    values=result['per_serving']
+    st.markdown('**Estimated nutrition · per serving**')
+    cols=st.columns(4)
+    for c,n in zip(cols,['calories','protein','carbs','fat']):
+        v=values.get(n); c.metric(LABELS[n], '—' if v is None else f'{v:.0f}' if n=='calories' else f'{v:.1f}')
+    st.caption(' · '.join(f"{LABELS[n]}: {'unknown' if values.get(n) is None else format(values[n],'.1f')}" for n in ['fiber','sugar','sodium']))
+    checks=check_targets(result,rules)
+    if checks:
+        statuses={c['Status'] for c in checks}
+        if statuses=={'Meets'}: st.success('All selected targets met by the available estimates.')
+        else: st.warning('Not all selected nutrition targets are met or verifiable. Review or regenerate before relying on this meal.')
+        st.dataframe(pd.DataFrame(checks),hide_index=True,use_container_width=True)
+    if st.checkbox('Show local USDA ingredient matches and coverage',key='nutrition_sources_'+prefix):
+        st.caption('Automatic generic food matches are estimates, not laboratory measurements or allergy verification. Review food descriptions and raw/cooked state. Missing nutrients are never treated as zero.')
+        for a in result['sources']:
+            st.write(f"{a['ingredient']} ({a['grams']:g} g) — {a.get('description',a['status'])}")
+            if 'fdc_id' in a: st.markdown(f"[USDA record {a['fdc_id']}](https://fdc.nal.usda.gov/food-details/{a['fdc_id']}/nutrients) · text-match score {a['match_score']:.2f}")
+
+def make_recipe(ledger, when, meal_type, request, avoid=()):
+    local_pantry=pantry_days(ledger,when)
+    refs=rank(corpus(),local_pantry,excluded=avoid,k=5) if local_pantry else []
+    history=st.session_state.messages+ [{'role':'user','content':'Previously marked cooked: '+x[:1000]} for x in st.session_state.cooked[-5:]]
+    rows,error=catalog_status()
+    if error: st.warning(f'Local nutrition dataset unavailable ({error}). Recipes still generate, but targets remain unverified. See data/README.md or retry in Settings.')
+    nutrition_refs=nutrition_context(local_pantry) if rows else []
+    def call(feedback=None):
+        recipe=generate_recipe(key,model,ledger,when,meal_type,refs,history,request,allergies,use_all,saved_context(),preferences,targets,avoid,feedback,nutrition_references=nutrition_refs)
+        return recipe, analyze(recipe) if rows else None
+    recipe,nutrition=call()
+    if targets and rows:
+        checks=check_targets(nutrition or {},targets)
+        if any(c['Status'] in ('Misses','Unknown') for c in checks):
+            try:
+                alternate, alternate_nutrition=call(checks)
+                if goal_penalty(check_targets(alternate_nutrition or {},targets)) < goal_penalty(checks):
+                    recipe,nutrition=alternate,alternate_nutrition
+            except Exception:
+                st.warning('Nutrition revision was unavailable; the original attempt remains flagged for review.')
+    return recipe,nutrition,refs
+
 def answer(request, is_recipe=False):
     try:
         with st.spinner('Retrieving recipes and generating a response…'):
-            rows=corpus(); refs=rank(rows,pantry,k=5)
-            history=st.session_state.messages+ [{'role':'user','content':'Previously marked cooked: '+x} for x in st.session_state.cooked[-5:]]
-            result=generate(key,model,pantry,refs,history,request,allergies,use_all,context(st.session_state.cookbook) if st.session_state.get("include_book",False) else [],preferences=preferences)
-        st.session_state.refs=refs; st.session_state.messages.extend([{'role':'user','content':request},{'role':'assistant','content':result}])
-        if is_recipe: 
-            st.session_state.last_recipe=result
-            st.session_state.recipe_count+=1
+            if is_recipe:
+                structured,nut,refs=make_recipe(st.session_state.inventory,date.today(),st.session_state.get('generator_meal_type','Dinner'),request,st.session_state.used_titles[-30:])
+                _,report=allocate(st.session_state.inventory,structured,date.today())
+                result=render_recipe(structured,report)
+                st.session_state.last_structured=structured; st.session_state.last_nutrition=nut; st.session_state.last_cooked=False; st.session_state.last_report=report
+                st.session_state.used_titles.append(structured['title'])
+                st.session_state.refs=refs
+            else:
+                refs=rank(corpus(),pantry,k=5) if pantry else []
+                history=st.session_state.messages+ [{'role':'user','content':'Previously marked cooked: '+x[:1000]} for x in st.session_state.cooked[-5:]]
+                result=generate(key,model,pantry,refs,history,request,allergies,use_all,saved_context(),preferences=preferences,excluded=expired,targets=targets)
+            st.session_state.messages.extend([{'role':'user','content':request},{'role':'assistant','content':result}])
+            if is_recipe:
+                st.session_state.last_recipe=result; st.session_state.recipe_count+=1
         return True
     except Exception as e:
-        st.error(f'Request failed ({type(e).__name__}). Check API access, dataset availability and README setup. No fabricated dataset fallback is used.'); return False
+        st.error(f'Request failed ({type(e).__name__}). Check API access, model support, dataset availability and README setup.'); return False
+
 # Process actions before rendering shared output so all tabs reflect the latest state.
 with recipes:
     st.subheader('3 · Generate a meal')
+    st.selectbox('Meal type',['Breakfast','Lunch','Dinner'],index=2,key='generator_meal_type')
     make=st.button('Generate recipe',type='primary',disabled=not key or not pantry)
     if make: answer('Generate one practical meal using my current pantry and prioritize soon-to-expire ingredients.',True)
     if st.button('Suggest a different recipe',disabled=not key or not pantry):
         answer('Suggest a substantially different recipe using the current pantry; avoid previous and cooked recipes.',True)
-    st.caption('First retrieval may download the full Kaggle archive (~638 MB); up to 100,000 rows are read.')
+    st.caption('Uses the prepared local RecipeNLG index when available. Otherwise, if downloads are enabled, the first request may download the Kaggle archive (~638 MB) and save the processed index.')
     recipe_slot=st.container()
 with assistant:
     st.subheader('4 · Ask your AI chef')
-    st.caption('Ask for alternatives, substitutions or cooking advice. Your current pantry and recent conversation are included.')
+    st.caption('Ask for alternatives, substitutions or cooking advice. For structured nutrition estimates and inventory deductions, use Recipe Generator.')
     st.checkbox('Include saved cookbook recipes in AI context',key='include_book')
     chat_slot=st.container()
     with st.form('chat',clear_on_submit=True):
         prompt=st.text_input('Ask your cooking assistant',max_chars=1500)
-        send=st.form_submit_button('Send',disabled=not key or not pantry)
+        send=st.form_submit_button('Send',disabled=not key)
     if send and prompt.strip():
         if answer(prompt,False): st.session_state.recipe_count+=1; st.rerun()
 with recipe_slot:
@@ -142,7 +290,8 @@ with recipe_slot:
         with st.container(border=True):
             recipe_heading()
             st.markdown(st.session_state.last_recipe)
-        save_controls(st.session_state.last_recipe,'latest')
+        save_controls(st.session_state.last_recipe,'latest',st.session_state.last_structured)
+        nutrition_panel(st.session_state.last_nutrition,targets,'latest')
         with st.container(border=True):
             st.subheader('Your Shopping List')
             st.caption('Buy only what you need. Review the AI-suggested items and assumed staples before shopping.')
@@ -166,9 +315,20 @@ with recipe_slot:
             else: st.info('No items extracted. Review the recipe and add anything you need manually.')
             st.download_button('Download remaining shopping list','\n'.join(remaining),'mealplangpt-shopping-list.txt','text/plain',key='shop_download_'+rid)
 
-        if st.button('Mark latest recipe as cooked'):
-            if st.session_state.last_recipe not in st.session_state.cooked: st.session_state.cooked.append(st.session_state.last_recipe)
-            st.success('Saved to this session’s cooked history.')
+        if not st.session_state.last_cooked and st.session_state.last_structured:
+            _,current_allocation=allocate(st.session_state.inventory,st.session_state.last_structured,date.today())
+            with st.expander('Review current inventory allocation before cooking'):
+                st.dataframe(pd.DataFrame(current_allocation),hide_index=True,use_container_width=True)
+                st.caption('Only measured valid stock is deducted. Review ingredient equivalence and any additional purchases before confirming.')
+            if st.session_state.last_nutrition is None or any(v is None for v in st.session_state.last_nutrition['per_serving'].values()):
+                if st.button('Calculate / refresh recipe nutrition'):
+                    st.session_state.last_nutrition=analyze(st.session_state.last_structured); st.rerun()
+            if st.checkbox('Confirm I cooked the full recipe and want to deduct available measured ingredients',key='deduct_latest_'+rid):
+                if st.button('Mark latest recipe as cooked'):
+                    ledger, report=allocate(st.session_state.inventory,st.session_state.last_structured,date.today())
+                    st.session_state.inventory=ledger; st.session_state.editor_version+=1; st.session_state.last_cooked=True
+                    st.session_state.cooked.append(st.session_state.last_recipe); st.rerun()
+        elif st.session_state.last_cooked: st.success('Cooked · measured pantry quantities updated. Unknown quantities were not deducted.')
     else:
         st.info('Add ingredients in My Kitchen, then generate your first meal here.')
     if st.session_state.refs:
@@ -202,6 +362,10 @@ with book_tab:
                 st.caption('Saved '+r['saved'])
                 with st.expander('View recipe and notes'):
                     st.markdown(r['recipe'])
+                    if r.get('structured'):
+                        if st.button('Calculate nutrition',key='book_nut_'+rid):
+                            st.session_state['book_nut_result_'+rid]=analyze(r['structured'])
+                        if 'book_nut_result_'+rid in st.session_state: nutrition_panel(st.session_state['book_nut_result_'+rid],targets,'book_'+rid)
                     with st.form('edit_'+rid):
                         title=st.text_input('Recipe name',value=r['title'],max_chars=150)
                         notes=st.text_area('Personal cooking notes',value=r['notes'],max_chars=4000)
