@@ -291,7 +291,7 @@ with recipes:
     st.caption('Uses the prepared local RecipeNLG index when available. Otherwise, if downloads are enabled, the first request may download the Kaggle archive (~638 MB) and save the processed index.')
     recipe_slot=st.container()
 with assistant:
-    st.subheader('4 · Ask your AI chef')
+    st.subheader('5 · Ask your AI chef')
     st.caption('Ask for alternatives, substitutions or cooking advice. For structured nutrition estimates and inventory deductions, use Recipe Generator.')
     st.checkbox('Include saved cookbook recipes in AI context',key='include_book')
     chat_slot=st.container()
@@ -301,7 +301,7 @@ with assistant:
     if send and prompt.strip():
         if answer(prompt,False): st.session_state.recipe_count+=1; st.rerun()
 with plan_tab:
-    st.subheader('5 · Plan several days')
+    st.subheader('4 · Plan several days')
     st.caption('Each meal is planned against what the earlier meals leave behind, and the calendar moves forward, so soon-to-expire items are used first. Your actual pantry is not changed.')
     c1,c2,c3=st.columns([1,2,1])
     plan_days=c1.number_input('Days',min_value=1,max_value=MAX_DAYS,value=3,step=1)
