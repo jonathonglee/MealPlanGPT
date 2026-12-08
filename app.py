@@ -12,6 +12,7 @@ from inventory import FACTORS, grams, pantry_days, allocate
 from structured import render_recipe
 from nutrition import analyze, check_targets, LABELS, goal_penalty
 from nutrition_catalog import catalog_status, nutrition_context, retry_catalog, INDEX, ARCHIVE
+from planner import plan_meals, combined_shopping, rescued_items, MAX_DAYS, MAX_MEALS, MEAL_ORDER
 
 st.set_page_config(page_title='MealPlanGPT',page_icon='🍲',layout='wide')
 apply_styles()
@@ -51,7 +52,7 @@ key, key_status = read_setting('OPENAI_API_KEY')
 model, _ = read_setting('OPENAI_MODEL', 'gpt-4.1-mini')
 print('MealPlanGPT startup diagnostic: OpenAI API key detected:', bool(key),
       '|', key_status, flush=True)
-for name,value in {'inventory':[], 'messages':[], 'cooked':[], 'last_recipe':'', 'refs':[], 'editor_version':0,'detected':[], 'recipe_count':0,'cookbook':[], 'include_book':True,'last_structured':None,'last_nutrition':None,'last_cooked':False,'used_titles':[],'last_report':[]}.items():
+for name,value in {'inventory':[], 'messages':[], 'cooked':[], 'last_recipe':'', 'refs':[], 'editor_version':0,'detected':[], 'recipe_count':0,'cookbook':[], 'include_book':True,'last_structured':None,'last_nutrition':None,'last_cooked':False,'used_titles':[],'last_report':[],'meal_plan':None}.items():
     if name not in st.session_state: st.session_state[name]=value
 @st.cache_resource(show_spinner=False)
 def corpus(): return load_recipes()
@@ -111,10 +112,10 @@ with st.sidebar:
     st.caption('Dates are planning signals, not proof of food safety. Check storage and condition independently.')
     if st.button('Reset session'):
         for n in ['inventory','messages','cooked','last_recipe','refs','detected']: st.session_state[n]=[] if n!='last_recipe' else ''
-        st.session_state.recipe_count=0; st.session_state.last_structured=None; st.session_state.last_nutrition=None; st.session_state.last_cooked=False; st.session_state.used_titles=[]; st.session_state.last_report=[]; st.session_state.editor_version+=1; st.rerun()
+        st.session_state.recipe_count=0; st.session_state.last_structured=None; st.session_state.last_nutrition=None; st.session_state.last_cooked=False; st.session_state.used_titles=[]; st.session_state.last_report=[]; st.session_state.meal_plan=None; st.session_state.editor_version+=1; st.rerun()
     st.caption('Nutrition goals are included in AI generation requests. Nutrition retrieval is local; only selected nutrient records and recipe context are sent to OpenAI.')
     st.caption('Photos and pantry/chat context are sent to the configured AI provider when you request analysis. Avoid personal information. History and cookbook are session-only unless you export your cookbook. Saved recipes may be sent to the AI when cookbook context is enabled.')
-kitchen, recipes, assistant, book_tab = st.tabs(['My Kitchen','Recipe Generator','AI Cooking Assistant','Your Cookbook'])
+kitchen, recipes, plan_tab, assistant, book_tab = st.tabs(['My Kitchen','Recipe Generator','Meal Plan','AI Cooking Assistant','Your Cookbook'])
 with kitchen:
     st.subheader('1 · Scan your fridge (optional)')
     photo=st.file_uploader('Upload a JPG, PNG or WEBP',type=['jpg','jpeg','png','webp'])
@@ -299,6 +300,77 @@ with assistant:
         send=st.form_submit_button('Send',disabled=not key)
     if send and prompt.strip():
         if answer(prompt,False): st.session_state.recipe_count+=1; st.rerun()
+with plan_tab:
+    st.subheader('5 · Plan several days')
+    st.caption('Each meal is planned against what the earlier meals leave behind, and the calendar moves forward, so soon-to-expire items are used first. Your actual pantry is not changed.')
+    c1,c2,c3=st.columns([1,2,1])
+    plan_days=c1.number_input('Days',min_value=1,max_value=MAX_DAYS,value=3,step=1)
+    plan_meal_types=c2.multiselect('Meals each day',MEAL_ORDER,default=['Dinner'])
+    plan_start=c3.date_input('Start date',value=date.today(),min_value=date.today())
+    planned_count=int(plan_days)*len(plan_meal_types)
+    too_many=planned_count>MAX_MEALS
+    if too_many: st.warning(f'Up to {MAX_MEALS} meals per plan. Choose fewer days or meal types.')
+    elif planned_count: st.caption(f'{planned_count} meal(s). Each meal is one AI request (two if nutrition targets need a revision), so this can take a minute.')
+    if st.button('Generate meal plan',type='primary',disabled=not key or not pantry or not plan_meal_types or too_many):
+        progress=st.progress(0.0,text='Starting meal plan…')
+        def report_progress(done,total,when,meal):
+            progress.progress(done/total,text=f'Planning {meal.lower()} for {when:%a %b %d} ({done+1} of {total})…' if meal else 'Meal plan ready.')
+        try:
+            result=plan_meals(st.session_state.inventory,plan_start,int(plan_days),plan_meal_types,make_recipe,avoid=st.session_state.used_titles[-30:],on_progress=report_progress)
+            st.session_state.meal_plan=result
+            st.session_state.used_titles+=[m['recipe']['title'] for m in result['meals']]
+            st.session_state.recipe_count+=len(result['meals'])
+        except Exception as e:
+            st.error(f'Meal plan failed ({type(e).__name__}). Check API access, dataset availability and README setup.')
+    result=st.session_state.get('meal_plan')
+    if result:
+        meals=result['meals']
+        if result['error']: st.warning(result['error']+' The meals planned so far are shown below.')
+        rescued=rescued_items(meals); shopping=combined_shopping(meals)
+        m1,m2,m3=st.columns(3)
+        m1.metric('Meals planned',f"{len(meals)} of {result['requested']}")
+        m2.metric('Soon-to-expire items used',len(rescued))
+        m3.metric('Items to buy',sum(not s.startswith('Check stock') for s in shopping))
+        if rescued: st.success('Uses before they expire: '+', '.join(rescued))
+        if meals:
+            dates=list(dict.fromkeys(m['date'] for m in meals))
+            for day_tab,day in zip(st.tabs([f'Day {i} · {d:%a %b %d}' for i,d in enumerate(dates,1)]),dates):
+                with day_tab:
+                    for idx,m in enumerate(meals):
+                        if m['date']!=day: continue
+                        r=m['recipe']
+                        with st.container(border=True):
+                            st.markdown(f"**{m['meal_type']}** · {r['title']}")
+                            per=(m['nutrition'] or {}).get('per_serving',{})
+                            facts=[f"{r['servings']} servings",f"{r['minutes']} min"]
+                            if per.get('calories') is not None: facts.append(f"{per['calories']:.0f} kcal/serving")
+                            if per.get('protein') is not None: facts.append(f"{per['protein']:.0f} g protein")
+                            st.caption(' · '.join(facts))
+                            if m['rescued']: st.caption('Uses soon-to-expire: '+', '.join(m['rescued']))
+                            text=render_recipe(r,m['report'])
+                            with st.expander('View recipe'):
+                                st.markdown(text)
+                            save_controls(text,f'plan_{idx}',r)
+            with st.container(border=True):
+                st.subheader('Combined shopping list')
+                st.caption('Totals across every planned meal, after using measured pantry stock. Review before shopping.')
+                if shopping:
+                    for s in shopping: st.markdown('- '+s)
+                else: st.info('Nothing to buy based on measured stock.')
+                plan_text='\n\n---\n\n'.join(f"Day {(m['date']-meals[0]['date']).days+1} ({m['date']:%a %b %d}) · {m['meal_type']}\n\n"+render_recipe(m['recipe'],m['report']) for m in meals)
+                plan_text+='\n\n---\n\n## Combined shopping list\n\n'+('\n'.join('- '+s for s in shopping) or '- None')
+                st.download_button('Download meal plan',plan_text,'mealplangpt-meal-plan.md','text/markdown')
+            with st.expander('Pantry left after this plan (preview only)'):
+                left=[{'Ingredient':r['Ingredient'],'Expiration':r['Expiration'],'Remaining':'unknown' if r.get('Quantity') is None else f"{r['Quantity']:.2f} {r.get('Unit','g')}"} for r in result['ledger']]
+                st.dataframe(pd.DataFrame(left),hide_index=True,use_container_width=True)
+                st.caption('Your real pantry only changes when you mark a recipe as cooked.')
+        if st.button('Clear meal plan'):
+            st.session_state.meal_plan=None; st.rerun()
+    elif pantry:
+        st.info('Choose days and meals, then generate a plan.')
+    else:
+        st.info('Add ingredients in My Kitchen first.')
+
 with recipe_slot:
     if st.session_state.last_recipe:
         with st.container(border=True):
